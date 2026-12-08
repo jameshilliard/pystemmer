@@ -50,10 +50,10 @@ jobs:
         python runtests.py -v
         pytest -v
     - name: Build source distribution
-      if: matrix.python-version == '3.14'
+      if: matrix.python-version == '3.15'
       run: python setup.py sdist
     - name: Build wheel from source distribution without network
-      if: matrix.python-version == '3.14'
+      if: matrix.python-version == '3.15'
       env:
         PIP_NO_INDEX: "1"
         http_proxy: http://127.0.0.1:9
