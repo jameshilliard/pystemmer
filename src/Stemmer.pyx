@@ -25,6 +25,8 @@ r"""Stemmer: stemming algorithms from the snowball project.
 """
 __docformat__ = "restructuredtext en"
 
+cimport cython
+
 cdef extern from *:
     ctypedef char** const_char_ptr_ptr "const char **"
     
@@ -40,6 +42,29 @@ cdef extern from "libstemmer.h":
     cdef void         sb_stemmer_delete(sb_stemmer * stemmer)
     cdef const sb_symbol *  sb_stemmer_stem(sb_stemmer * stemmer, const sb_symbol * word, int size)
     cdef int          sb_stemmer_length(sb_stemmer * stemmer)
+
+# The maximum cache size is accessed without holding a lock, so use atomic
+# operations for it on free-threaded builds.
+cdef extern from *:
+    """
+    static inline Py_ssize_t pystemmer_load(Py_ssize_t *p) {
+    #ifdef Py_GIL_DISABLED
+        return _Py_atomic_load_ssize_relaxed(p);
+    #else
+        return *p;
+    #endif
+    }
+
+    static inline void pystemmer_store(Py_ssize_t *p, Py_ssize_t v) {
+    #ifdef Py_GIL_DISABLED
+        _Py_atomic_store_ssize_relaxed(p, v);
+    #else
+        *p = v;
+    #endif
+    }
+    """
+    Py_ssize_t pystemmer_load(Py_ssize_t * p)
+    void pystemmer_store(Py_ssize_t * p, Py_ssize_t v)
 
 def algorithms(aliases=False):
     """Get a list of the names of the available stemming algorithms.
@@ -82,8 +107,9 @@ def version():
 cdef class Stemmer:
     """An instance of a stemming algorithm.
 
-    The algorithm has internal state, so must not be called concurrently.
-    ie, only a single thread should access the instance at any given time.
+    Instances can be used from multiple threads without corrupting their
+    state, but sharing an instance between threads is liable to be slow, so
+    if you want to stem concurrently we suggest using one per thread.
 
     When creating a `Stemmer` object, there is one required argument: the
     name of the algorithm to use in the new stemmer.  A list of the valid
@@ -109,8 +135,12 @@ cdef class Stemmer:
     """
     cdef sb_stemmer * cobj
     cdef object cache
-    cdef object counter
-    cdef int max_cache_size
+    cdef Py_ssize_t max_cache_size
+
+    def __cinit__(self):
+        # The cache dict is never replaced, only modified in place, so it can
+        # be used without holding a lock: dict operations are thread-safe.
+        self.cache = {}
 
     def __init__ (self, algorithm, int maxCacheSize = 10000):
         """Initialise a stemmer.
@@ -118,13 +148,18 @@ cdef class Stemmer:
         See the class documentation for details.
 
         """
+        cdef sb_stemmer * new_cobj
+        cdef sb_stemmer * old_cobj
         alg = algorithm.encode(u'ascii')
-        self.cobj = sb_stemmer_new(alg, 'UTF_8')
-        if self.cobj == NULL:
+        new_cobj = sb_stemmer_new(alg, 'UTF_8')
+        if new_cobj == NULL:
             raise KeyError("Stemming algorithm '%s' not found" % algorithm)
-        self.max_cache_size = maxCacheSize
-        self.counter = 0
-        self.cache = {}
+        with cython.critical_section(self):
+            old_cobj = self.cobj
+            self.cobj = new_cobj
+        sb_stemmer_delete(old_cobj)
+        pystemmer_store(&self.max_cache_size, maxCacheSize)
+        self.cache.clear()
 
     def __dealloc__ (self):
         sb_stemmer_delete(self.cobj)
@@ -140,24 +175,50 @@ cdef class Stemmer:
 
         """
         def __set__(self, int size):
-            self.max_cache_size = size
+            pystemmer_store(&self.max_cache_size, size)
             if size == 0:
-                self.cache = {}
-                self.counter = 0
+                self.cache.clear()
             else:
-                self.__purgeCache()
+                self._purgeCache()
         def __get__(self):
-            return self.max_cache_size
+            return pystemmer_load(&self.max_cache_size)
 
-    def __purgeCache (self):
-        if len(self.cache) < self.max_cache_size:
+    cdef _purgeCache (self):
+        cdef Py_ssize_t max_cache_size = pystemmer_load(&self.max_cache_size)
+        cdef Py_ssize_t excess
+        if len(self.cache) < max_cache_size:
             return
-        newcache = {}
-        mincounter = self.counter - int(self.max_cache_size * 8 / 10)
-        for (word, cacheditem) in self.cache.iteritems():
-            if cacheditem[1] > mincounter:
-                newcache[word] = cacheditem
-        self.cache = newcache
+        excess = len(self.cache) - max_cache_size * 8 // 10
+        # Iterate over a snapshot: dict.copy() doesn't call back into Python
+        # code, so the iteration can't be disturbed by concurrent changes to
+        # the cache (e.g. from another thread during a key's __hash__).
+        snapshot = self.cache.copy()
+        # Evict entries which haven't been used since the last purge, oldest
+        # first, then if that isn't enough the oldest of the others.
+        for used in (False, True):
+            for (word, cacheditem) in snapshot.items():
+                if excess <= 0:
+                    break
+                if cacheditem[1] is used and \
+                        self.cache.pop(word, None) is not None:
+                    excess -= 1
+        for cacheditem in snapshot.values():
+            cacheditem[1] = False
+
+    cdef _stem (self, word):
+        cdef const char * c_word = word
+        cdef int size = len(word)
+        cdef const sb_symbol * stemmed
+        cdef int length
+        # The native stemmer keeps the stemmed word in a buffer it owns, so
+        # only one thread may use it at a time.  This critical section is a
+        # no-op on builds with the GIL, where none of this calls back into
+        # Python code.
+        with cython.critical_section(self):
+            stemmed = sb_stemmer_stem(self.cobj, <const sb_symbol*>c_word, size)
+            length = sb_stemmer_length(self.cobj)
+            result = PyUnicode_FromStringAndSize(<const char*>stemmed, length)
+        return result
 
     def stemWord (self, word):
         """Stem a word.
@@ -171,31 +232,31 @@ cdef class Stemmer:
         string.
 
         """
-        cdef const char * c_word
         was_unicode = 0
         if isinstance(word, unicode):
             was_unicode = 1
-            word = word.encode(u'utf-8');
+            word = word.encode(u'utf-8')
 
-        if self.max_cache_size > 0:
+        cdef Py_ssize_t max_cache_size = pystemmer_load(&self.max_cache_size)
+        if max_cache_size > 0:
+            # Use self.cache directly rather than via a local variable: on
+            # free-threaded builds the extra reference count updates are
+            # atomic operations and measurably slow down cache hits.
             try:
                 cacheditem = self.cache[word]
-                result = cacheditem[0]
-                cacheditem[1] = self.counter
-                self.counter = self.counter + 1
             except KeyError:
-                c_word = word
-                c_word = <const char*>sb_stemmer_stem(self.cobj, <const sb_symbol*>c_word, len(word))
-                length = sb_stemmer_length(self.cobj)
-                result = PyUnicode_FromStringAndSize (c_word, length)
-                self.cache[word] = [result, self.counter]
-                self.counter = self.counter + 1
-                self.__purgeCache()
+                result = self._stem(word)
+                self.cache[word] = [result, False]
+                if len(self.cache) >= max_cache_size:
+                    self._purgeCache()
+            else:
+                result = cacheditem[0]
+                # Only write when the flag changes, so that repeated hits
+                # don't keep writing to memory shared between threads.
+                if cacheditem[1] is False:
+                    cacheditem[1] = True
         else:
-            c_word = word
-            c_word = <const char*>sb_stemmer_stem(self.cobj, <const sb_symbol*>c_word, len(word))
-            length = sb_stemmer_length(self.cobj)
-            result = PyUnicode_FromStringAndSize (c_word, length)
+            result = self._stem(word)
 
         if not was_unicode:
             return result.encode(u'utf-8')
